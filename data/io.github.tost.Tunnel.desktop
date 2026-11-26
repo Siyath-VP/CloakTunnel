@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=TCP over SSL Tunnel
+GenericName=SSH over TLS Tunnel
+Comment=SSH over TLS with a custom SNI, as a local SOCKS5 proxy
+Exec=@EXEC@ %F
+Icon=io.github.tost.Tunnel
+Terminal=false
+Categories=Network;GTK;
+Keywords=ssh;ssl;tls;sni;tunnel;proxy;socks;vpn;
+StartupNotify=true

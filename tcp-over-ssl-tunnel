@@ -1,0 +1,11 @@
+#!/usr/bin/python3
+# Launcher. Uses the system Python on purpose: it ships the GTK 4 / libadwaita
+# bindings (python3-gi), which conda/venv interpreters usually lack.
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+
+from tost.__main__ import main  # noqa: E402
+
+sys.exit(main())
