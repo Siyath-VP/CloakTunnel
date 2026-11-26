@@ -7,6 +7,7 @@ Linux-only settings use extra keys, which the Windows app ignores but keeps.
 """
 
 import base64
+import ipaddress
 import json
 import os
 import re
@@ -44,6 +45,8 @@ class Profile:
     auto_reconnect: bool = True
     allow_lan: bool = False
     system_proxy: bool = False
+    route_all: bool = False
+    dns_server: str = "1.1.1.1"
     # Keys we don't manage (Color, Font_Color, ...) are written back untouched.
     extra: dict = field(default_factory=dict)
 
@@ -70,6 +73,13 @@ class Profile:
                 problems.append((name, "Port must be between 1 and 65535"))
         if self.ssh_enabled and self.socks_port == self.listen_port:
             problems.append(("socks_port", "SOCKS port and TLS listen port must differ"))
+        if self.route_all:
+            if not self.ssh_enabled:
+                problems.append(("route_all", "Routing all traffic needs the SSH client (Advanced)"))
+            try:
+                ipaddress.IPv4Address(self.dns_server.strip())
+            except ValueError:
+                problems.append(("dns_server", "DNS server must be an IPv4 address, e.g. 1.1.1.1"))
         return problems
 
     # ---- .tost serialization ----
@@ -91,6 +101,8 @@ class Profile:
             "SNI": self.sni.strip(),
             "LINUX_ALLOW_LAN": yes(self.allow_lan),
             "LINUX_SYSTEM_PROXY": yes(self.system_proxy),
+            "LINUX_ROUTE_ALL": yes(self.route_all),
+            "LINUX_DNS": self.dns_server.strip(),
         })
         return d
 
@@ -134,6 +146,8 @@ class Profile:
             auto_reconnect=yes("SSH_R", True),
             allow_lan=yes("LINUX_ALLOW_LAN", False),
             system_proxy=yes("LINUX_SYSTEM_PROXY", False),
+            route_all=yes("LINUX_ROUTE_ALL", False),
+            dns_server=raw.pop("LINUX_DNS", "1.1.1.1") or "1.1.1.1",
         )
         p.extra = raw
         return p

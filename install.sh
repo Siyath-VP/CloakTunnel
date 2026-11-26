@@ -34,6 +34,9 @@ if [ -n "$missing" ]; then
     echo "  sudo apt install$missing"
     exit 1
 fi
+if [ ! -x /usr/sbin/nft ] && ! command -v nft >/dev/null || ! command -v pkexec >/dev/null; then
+    echo "Note: “Route all traffic” needs nftables and pkexec: sudo apt install nftables pkexec"
+fi
 
 rm -rf "$DEST"
 mkdir -p "$DEST" "$(dirname "$BIN")" "$(dirname "$DESKTOP")" "$(dirname "$ICON")"

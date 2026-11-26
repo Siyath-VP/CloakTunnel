@@ -44,6 +44,9 @@ def run(target):
                   f"{' — ' + data['detail'] if data['detail'] else ''}", flush=True)
             if data["state"] not in ACTIVE_STATES:
                 done.set()
+        elif kind == "route":
+            print(f"{time.strftime('%H:%M:%S')} == ROUTE ALL: {data['state'].upper()}"
+                  f"{' — ' + data['detail'] if data['detail'] else ''}", flush=True)
 
     engine = TunnelEngine(profile, on_event)
     signal.signal(signal.SIGINT, lambda *_: engine.stop(wait=False))

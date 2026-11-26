@@ -13,8 +13,9 @@ import your existing profiles and keep using them on both systems.
 
 ## Install
 
-Needs `python3-gi`, `gir1.2-adw-1` and `openssh-client`. All three are present on
-a standard Ubuntu desktop.
+Needs `python3-gi`, `gir1.2-adw-1` and `openssh-client`. *Route all traffic*
+also needs `nftables` and `pkexec`. All of these are present on a standard
+Ubuntu desktop.
 
 ```bash
 sh install.sh
@@ -37,10 +38,46 @@ installing, use `python3 tcp-over-ssl-tunnel` from this folder.
 Profiles are saved automatically to `~/.config/tcp-over-ssl-tunnel/profiles`
 (mode 0600). As in the Windows app, the password is stored in the profile.
 
+## Route all traffic (VPN mode)
+
+Turn on **Route all traffic** to send every app through the tunnel: terminal
+tools, apt, Snap and Flatpak apps, games, and apps that ignore proxy settings.
+No proxy setup is needed in any app.
+
+```
+any app ──TCP──▶ nftables redirect ──▶ transparent proxy :10801 ──▶ ssh SOCKS ──▶ tunnel
+        ──DNS──▶ nftables redirect ──▶ DNS proxy :10853 ──TCP──▶ ssh SOCKS ──▶ 1.1.1.1
+```
+
+- When the tunnel connects, GNOME asks for your password once. A small root
+  helper (`tost/routehelper.py`) installs one nftables table, `inet tost`, and
+  holds it for the session.
+- **Disconnect** removes the table. If the app crashes, the helper notices and
+  removes the table itself. A reboot also clears it, because nothing is saved
+  permanently.
+- If rules are ever left behind, the app shows a **Restore Network** banner. You
+  can also run `tcp-over-ssl-tunnel --restore-network`, or `sudo nft delete table inet tost`.
+
+What gets through, and what doesn't:
+
+| Traffic | In VPN mode |
+|---|---|
+| All TCP (web, apps, apt, git, ssh, …) | Through the tunnel |
+| DNS (any resolver, including your router's) | Sent as TCP through the tunnel to the DNS server in **Advanced** (default `1.1.1.1`) |
+| LAN (192.168.x, 10.x, printers, router page) | Direct, not tunnelled |
+| Other UDP: voice/video calls, games, QUIC, NTP | **Blocked.** `ssh -D` carries TCP only. Browsers fall back to TCP automatically. |
+| IPv6 | **Blocked.** AAAA lookups return no address, so apps use IPv4 straight away. |
+| Ping (ICMP) | Blocked |
+| Connections already open when VPN mode starts | Reset, so they reconnect through the tunnel |
+| Tunnel drops / reconnecting | Everything is blocked until it is back (kill switch), never sent around the tunnel |
+
+Docker containers and VMs use their own network paths and are not covered.
+
 ### Terminal mode
 
 ```bash
 tcp-over-ssl-tunnel --cli "Profile name"     # or a path to a .tost file
+tcp-over-ssl-tunnel --restore-network        # remove routing rules left by a crash
 ```
 
 ## Differences from the Windows version

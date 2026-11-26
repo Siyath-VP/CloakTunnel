@@ -1,6 +1,7 @@
 """GTK 4 / libadwaita user interface."""
 
 import signal
+import threading
 import time
 from pathlib import Path
 
@@ -10,12 +11,13 @@ gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
 from gi.repository import Adw, Gdk, Gio, GLib, Gtk, Pango  # noqa: E402
 
-from . import APP_ID, APP_NAME, VERSION, sysproxy  # noqa: E402
+from . import APP_ID, APP_NAME, VERSION, routeall, sysproxy  # noqa: E402
 from .profile import Profile, ProfileStore, Settings  # noqa: E402
 from .tunnel import (ACTIVE_STATES, CONNECTED, CONNECTING, FAILED, LISTENING,  # noqa: E402
                      RECONNECTING, STARTING, STOPPED, TunnelEngine, forget_host_key)
 
 DATA_DIR = Path(__file__).resolve().parent.parent / "data"
+LOG_FILE = Path(GLib.get_user_state_dir()) / "tcp-over-ssl-tunnel" / "tunnel.log"
 
 TLS_CHOICES = [("auto", "Automatic"), ("tls1.3", "TLS 1.3"), ("tls1.2", "TLS 1.2"),
                ("tls1.1", "TLS 1.1 (legacy)"), ("tls1.0", "TLS 1.0 (legacy)")]
@@ -83,6 +85,8 @@ class Window(Adw.ApplicationWindow):
         self._rates = (0.0, 0.0)
         self._totals = (0, 0)
         self._quit_after_stop = False
+        self.route_state = "off"
+        self._state_detail = ""
 
         if self.proxy.active and self.proxy.restore_stale():
             GLib.idle_add(self.toast, "Restored your previous system proxy settings")
@@ -96,6 +100,7 @@ class Window(Adw.ApplicationWindow):
         self._refresh_profiles(select=self.profile.name)
         self._apply_profile(self.profile)
         self._render_state(STOPPED, "")
+        self.banner.set_revealed(routeall.leftover_rules())
         GLib.timeout_add_seconds(1, self._tick)
         self.connect("close-request", self._on_close_request)
 
@@ -130,6 +135,11 @@ class Window(Adw.ApplicationWindow):
 
         header = Adw.HeaderBar()
         toolbar.add_top_bar(header)
+        self.banner = Adw.Banner(
+            title="Traffic routing from an earlier session is still active, so the internet may not work",
+            button_label="Restore Network")
+        self.banner.connect("button-clicked", self._restore_network)
+        toolbar.add_top_bar(self.banner)
         self.stack = Adw.ViewStack()
         switcher = Adw.ViewSwitcher(stack=self.stack, policy=Adw.ViewSwitcherPolicy.WIDE)
         header.set_title_widget(switcher)
@@ -229,7 +239,12 @@ class Window(Adw.ApplicationWindow):
         page.add(self.tls_group)
 
         # Proxy
-        self.proxy_group = Adw.PreferencesGroup(title="Local Proxy")
+        self.proxy_group = Adw.PreferencesGroup(title="Traffic")
+        self.route_row = Adw.SwitchRow(
+            title="Route all traffic (VPN mode)",
+            subtitle="Every app goes through the tunnel. UDP (calls, games) and IPv6 are blocked. "
+                     "Asks for your password when connecting.")
+        self.route_row.add_prefix(Gtk.Image(icon_name="network-vpn-symbolic"))
         self.socks_row = Adw.SpinRow.new_with_range(1, 65535, 1)
         self.socks_row.set_title("SOCKS5 port")
         self.reconnect_row = Adw.SwitchRow(title="Reconnect automatically",
@@ -245,17 +260,20 @@ class Window(Adw.ApplicationWindow):
         self.listen_row.set_subtitle("Local port between SSH and the TLS connection")
         self.ssh_row = Adw.SwitchRow(title="Run SSH client",
                                      subtitle="Turn off to use only the TLS forwarder with another SSH app")
+        self.dns_row = Adw.EntryRow(title="DNS server for VPN mode (IPv4)")
+        advanced.add_row(self.dns_row)
         advanced.add_row(self.listen_row)
         advanced.add_row(self.ssh_row)
-        for row in (self.socks_row, self.reconnect_row, self.sysproxy_row, self.lan_row, advanced):
+        for row in (self.route_row, self.socks_row, self.reconnect_row, self.sysproxy_row, self.lan_row,
+                    advanced):
             self.proxy_group.add(row)
         page.add(self.proxy_group)
 
-        for row in (self.host_row, self.user_row, self.pass_row, self.sni_row):
+        for row in (self.host_row, self.user_row, self.pass_row, self.sni_row, self.dns_row):
             row.connect("changed", self._on_field_changed)
         for row in (self.port_row, self.socks_row, self.listen_row):
             row.connect("notify::value", self._on_field_changed)
-        for row in (self.reconnect_row, self.sysproxy_row, self.lan_row, self.ssh_row):
+        for row in (self.route_row, self.reconnect_row, self.sysproxy_row, self.lan_row, self.ssh_row):
             row.connect("notify::active", self._on_field_changed)
         self.tls_row.connect("notify::selected", self._on_field_changed)
         return page
@@ -350,9 +368,12 @@ class Window(Adw.ApplicationWindow):
         self.sysproxy_row.set_active(p.system_proxy)
         self.lan_row.set_active(p.allow_lan)
         self.ssh_row.set_active(p.ssh_enabled)
+        self.route_row.set_active(p.route_all)
+        self.dns_row.set_text(p.dns_server)
         self._loading = False
         self._clear_errors()
         self._update_socks_subtitle()
+        self._update_route_dependents()
 
     def _read_fields(self):
         p = self.profile.copy()
@@ -368,13 +389,20 @@ class Window(Adw.ApplicationWindow):
         p.system_proxy = self.sysproxy_row.get_active()
         p.allow_lan = self.lan_row.get_active()
         p.ssh_enabled = self.ssh_row.get_active()
+        p.route_all = self.route_row.get_active()
+        p.dns_server = self.dns_row.get_text().strip()
         return p
+
+    def _update_route_dependents(self):
+        # With everything routed, the system proxy setting is redundant.
+        self.sysproxy_row.set_sensitive(not self.route_row.get_active())
 
     def _on_field_changed(self, row, *_):
         if self._loading:
             return
         row.remove_css_class("error")
         self._update_socks_subtitle()
+        self._update_route_dependents()
         if self._save_source:
             GLib.source_remove(self._save_source)
         self._save_source = GLib.timeout_add(500, self._save_now)
@@ -529,7 +557,8 @@ class Window(Adw.ApplicationWindow):
         if problems:
             rows = {"ssh_host": self.host_row, "ssh_port": self.port_row, "username": self.user_row,
                     "password": self.pass_row, "sni": self.sni_row, "socks_port": self.socks_row,
-                    "listen_port": self.listen_row}
+                    "listen_port": self.listen_row, "route_all": self.route_row,
+                    "dns_server": self.dns_row}
             for field, _ in problems:
                 rows[field].add_css_class("error")
             self.toast(problems[0][1])
@@ -538,6 +567,7 @@ class Window(Adw.ApplicationWindow):
         self._last_stats = None
         self._rates = (0.0, 0.0)
         self._totals = (0, 0)
+        self.route_state = "off"
         self._log("—" * 3 + f" {p.name}: {p.ssh_host}:{p.ssh_port}, SNI {p.clean_sni()} " + "—" * 3)
         self.engine = TunnelEngine(p, lambda kind, data: GLib.idle_add(self._on_engine_event, kind, data))
         self.engine.start()
@@ -546,7 +576,15 @@ class Window(Adw.ApplicationWindow):
         if kind == "log":
             self._log(data["msg"], data["level"])
         elif kind == "state":
+            level = {FAILED: "error", RECONNECTING: "warn", CONNECTED: "ok"}.get(data["state"], "info")
+            self._log(f"State: {data['state']}" + (f" — {data['detail']}" if data["detail"] else ""), level)
             self._on_state(data["state"], data["detail"])
+        elif kind == "route":
+            self._log(f"VPN mode: {data['state']}" + (f" — {data['detail']}" if data["detail"] else ""))
+            self.route_state = data["state"]
+            if self.route_state == "failed":
+                self.toast(f"Could not route all traffic: {data['detail']}")
+            self._render_state(self.state, self._state_detail)
         elif kind == "stats":
             now = time.monotonic()
             if self._last_stats:
@@ -560,8 +598,9 @@ class Window(Adw.ApplicationWindow):
 
     def _on_state(self, state, detail):
         prev, self.state = self.state, state
+        self._state_detail = detail
         p = self.engine.p if self.engine else self.profile
-        if state == CONNECTED and p.system_proxy and not self.proxy.active:
+        if state == CONNECTED and p.system_proxy and not p.route_all and not self.proxy.active:
             if self.proxy.enable(p.socks_port):
                 self._log("System proxy set to SOCKS 127.0.0.1:%d" % p.socks_port, "ok")
         if state in (STOPPED, FAILED) and self.proxy.active:
@@ -582,11 +621,17 @@ class Window(Adw.ApplicationWindow):
             self.badge.remove_css_class(cls)
         if style:
             self.badge.add_css_class(style)
-        self.status_title.set_label(title)
         if state == STOPPED:
             p = self._read_fields()
             detail = (f"Ready to connect to {p.ssh_host}" if p.ssh_host
                       else "Enter your server details below")
+        elif state == CONNECTED and self.route_state == "active":
+            title, detail = "Connected · VPN mode", "All apps go through the tunnel"
+        elif state == CONNECTED and self.route_state == "waiting":
+            detail = "Waiting for administrator permission to route all traffic…"
+        elif state == RECONNECTING and self.route_state == "active":
+            detail = f"{detail} · apps are blocked until it's back"
+        self.status_title.set_label(title)
         self.status_detail.set_label(detail or "")
         connected = state in (CONNECTED, LISTENING)
         self.copy_btn.set_visible(state == CONNECTED)
@@ -629,6 +674,14 @@ class Window(Adw.ApplicationWindow):
     # ------------------------------------------------------------ log
 
     def _log(self, msg, level="info"):
+        try:
+            if LOG_FILE.exists() and LOG_FILE.stat().st_size > 1_000_000:
+                LOG_FILE.replace(LOG_FILE.with_suffix(".log.1"))
+            LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
+            with LOG_FILE.open("a") as f:
+                f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} [{level}] {msg}\n")
+        except OSError:
+            pass
         buf = self.log_buf
         end = buf.get_end_iter()
         buf.insert_with_tags_by_name(end, time.strftime("%H:%M:%S  "), "time")
@@ -661,8 +714,26 @@ class Window(Adw.ApplicationWindow):
 
     def _clear_errors(self):
         for row in (self.host_row, self.port_row, self.user_row, self.pass_row, self.sni_row,
-                    self.socks_row, self.listen_row):
+                    self.socks_row, self.listen_row, self.route_row, self.dns_row):
             row.remove_css_class("error")
+
+    def _restore_network(self, *_):
+        self.banner.set_sensitive(False)
+
+        def work():
+            ok = routeall.restore_network()
+            GLib.idle_add(done, ok)
+
+        def done(ok):
+            self.banner.set_sensitive(True)
+            if ok:
+                self.banner.set_revealed(False)
+                self.toast("Network routing restored")
+            else:
+                self.toast("Could not restore: administrator permission was not granted")
+            return GLib.SOURCE_REMOVE
+
+        threading.Thread(target=work, daemon=True).start()
 
     def _notify(self, title, body):
         n = Gio.Notification.new(title)

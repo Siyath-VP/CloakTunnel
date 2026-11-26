@@ -33,6 +33,7 @@ import time
 from pathlib import Path
 
 from .profile import KNOWN_HOSTS
+from .routeall import RouteAll
 
 # Engine states
 STOPPED = "stopped"
@@ -128,6 +129,8 @@ class TunnelEngine:
         self._sni = self.p.clean_sni()
         self._dns_cache = {}
         self._askpass_dir = None
+        self._route = None
+        self._route_task = None
 
     # ---------------- public API (any thread) ----------------
 
@@ -205,6 +208,11 @@ class TunnelEngine:
                 self._set_state(LISTENING, f"TLS forwarder on 127.0.0.1:{self.p.listen_port}")
                 await self._stopping.wait()
                 return
+            if self.p.route_all:
+                self._route = RouteAll(self)
+                if not await self._route.start_listeners():
+                    final_state, final_detail = FAILED, "Ports needed to route all traffic are in use"
+                    return
             final_state, final_detail = await self._ssh_supervisor()
         finally:
             ticker.cancel()
@@ -212,6 +220,11 @@ class TunnelEngine:
             self._set_state(final_state, final_detail)
 
     async def _shutdown(self):
+        # Restore normal routing first, so apps aren't cut off while we tear down.
+        if self._route_task and not self._route_task.done():
+            self._route_task.cancel()
+        if self._route:
+            await self._route.disable()
         self._terminate_ssh()
         if self._ssh and self._ssh.returncode is None:
             try:
@@ -224,6 +237,8 @@ class TunnelEngine:
             t.cancel()
         if self._conn_tasks:
             await asyncio.gather(*self._conn_tasks, return_exceptions=True)
+        if self._route:
+            await self._route.close()
         if self._askpass_dir:
             shutil.rmtree(self._askpass_dir, ignore_errors=True)
         self.log("Tunnel stopped.")
@@ -289,7 +304,8 @@ class TunnelEngine:
                                             ssl_handshake_timeout=30),
                     40)
             except (OSError, asyncio.TimeoutError, ssl.SSLError) as e:
-                self._dns_cache.pop((host, port), None)
+                if not self._route:  # with all traffic routed, DNS needs this tunnel: keep the address
+                    self._dns_cache.pop((host, port), None)
                 reason = "timed out" if isinstance(e, asyncio.TimeoutError) else (
                     getattr(e, "reason", None) or getattr(e, "strerror", None) or str(e))
                 self.log(f"[#{cid}] TLS connection to {host}:{port} failed: {reason}", "error")
@@ -335,16 +351,16 @@ class TunnelEngine:
         self._dns_cache[(host, port)] = addr
         return addr
 
-    async def _pipe_both(self, c_reader, c_writer, s_reader, s_writer):
+    async def _pipe_both(self, c_reader, c_writer, s_reader, s_writer, count=True):
         async def pipe(src, dst, upload):
             while True:
                 data = await src.read(65536)
                 if not data:
                     return
                 dst.write(data)
-                if upload:
+                if count and upload:
                     self.bytes_up += len(data)
-                else:
+                elif count:
                     self.bytes_down += len(data)
                 await dst.drain()
 
@@ -465,6 +481,9 @@ class TunnelEngine:
                 self.log("SSH authenticated — SOCKS5 proxy ready on "
                          f"{'0.0.0.0' if self.p.allow_lan else '127.0.0.1'}:{self.p.socks_port}", "ok")
                 self._set_state(CONNECTED, f"SOCKS5 proxy on 127.0.0.1:{self.p.socks_port}")
+                if self._route and not self._route_task:
+                    server_ip = self._dns_cache.get((self.p.ssh_host.strip(), int(self.p.ssh_port)))
+                    self._route_task = asyncio.create_task(self._route.enable(server_ip))
                 continue
             if "permission denied" in low:
                 fatal = "Authentication failed — check username and password"
