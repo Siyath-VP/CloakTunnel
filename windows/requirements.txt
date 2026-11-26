@@ -1,0 +1,4 @@
+# Windows build dependencies (versions the app was tested with)
+PySide6-Essentials==6.12.0
+asyncssh==2.24.1
+pyinstaller

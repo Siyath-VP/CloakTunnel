@@ -23,7 +23,7 @@ import subprocess
 import time
 from pathlib import Path
 
-from .routehelper import PID_FILE
+from .routehelper import LEGACY, PID_FILE
 
 REDIRECT_PORT = 10801
 DNS_PORT = 10853
@@ -45,11 +45,14 @@ def helper_command(*args):
 
 def leftover_rules():
     """True if a previous session's redirect rules are still installed (helper gone)."""
-    try:
-        pid = int(Path(PID_FILE).read_text().strip())
-    except (OSError, ValueError):
-        return False
-    return not Path(f"/proc/{pid}").exists()
+    for pid_file in (PID_FILE, LEGACY[1]):
+        try:
+            pid = int(Path(pid_file).read_text().strip())
+        except (OSError, ValueError):
+            continue
+        if not Path(f"/proc/{pid}").exists():
+            return True
+    return False
 
 
 def restore_network():

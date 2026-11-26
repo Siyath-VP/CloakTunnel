@@ -1,3 +1,11 @@
 __pycache__/
 *.pyc
 *.tost
+# Windows build output
+.venv-win/
+build/
+dist/
+*.spec
+# VPN mode binaries: build.ps1 downloads them (pinned by SHA-256); only their licences are tracked
+windows/vendor/*
+!windows/vendor/*-LICENSE.txt

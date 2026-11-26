@@ -1,8 +1,8 @@
-"""Tunnel engine: TLS/SNI forwarder + managed OpenSSH dynamic (SOCKS) proxy.
+"""Tunnel engine: TLS/SNI forwarder + SSH dynamic (SOCKS) proxy.
 
-Data path (same design as the Windows app, with OpenSSH in place of plink):
+Data path (same design as the original app, with OpenSSH or asyncssh in place of plink):
 
-    browser --SOCKS5--> ssh -D 127.0.0.1:<socks>   (OpenSSH client)
+    browser --SOCKS5--> ssh -D 127.0.0.1:<socks>   (OpenSSH client, or asyncssh in-process)
                          |  plain SSH
                          v
                 127.0.0.1:<listen>  TLS forwarder (this module)
@@ -32,8 +32,12 @@ import threading
 import time
 from pathlib import Path
 
-from .profile import KNOWN_HOSTS
+from .profile import HOST_KEY_PREFIX, IS_WINDOWS, KNOWN_HOSTS
 from .routeall import RouteAll
+
+# "openssh" runs the system ssh client; "asyncssh" speaks SSH in-process (used
+# on Windows, where the inbox OpenSSH can't take a password non-interactively).
+SSH_BACKEND = os.environ.get("CLOAKTUNNEL_SSH_BACKEND") or ("asyncssh" if IS_WINDOWS else "openssh")
 
 # Engine states
 STOPPED = "stopped"
@@ -75,7 +79,9 @@ def tls_context(version):
 def port_free(port, host="127.0.0.1"):
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         # Like ssh's own listener: ignore TIME_WAIT leftovers, fail only on a live listener.
-        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        # (On Windows SO_REUSEADDR would let us bind over a live listener, so skip it.)
+        if not IS_WINDOWS:
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         try:
             s.bind((host, port))
             s.listen(1)
@@ -97,17 +103,40 @@ def ssh_supports(option):
 
 
 def host_key_alias(profile):
-    return f"tost-{profile.ssh_host.strip().lower()}-{profile.ssh_port}"
+    return f"{HOST_KEY_PREFIX}{profile.ssh_host.strip().lower()}-{profile.ssh_port}"
+
+
+def _known_host_lines():
+    try:
+        return KNOWN_HOSTS.read_text().splitlines()
+    except OSError:
+        return []
+
+
+def stored_host_key(alias):
+    """'keytype base64' stored for this server alias, or None."""
+    for line in _known_host_lines():
+        parts = line.split()
+        if len(parts) >= 3 and parts[0] == alias:
+            return f"{parts[1]} {parts[2]}"
+    return None
+
+
+def store_host_key(alias, key_text):
+    KNOWN_HOSTS.parent.mkdir(parents=True, exist_ok=True)
+    with KNOWN_HOSTS.open("a") as f:
+        f.write(f"{alias} {key_text}\n")
 
 
 def forget_host_key(profile):
-    """Remove the stored SSH host key for this profile's server."""
-    if not KNOWN_HOSTS.exists():
+    """Remove the stored SSH host key for this profile's server (OpenSSH and asyncssh alike)."""
+    alias = host_key_alias(profile)
+    lines = _known_host_lines()
+    kept = [l for l in lines if l.split()[:1] != [alias]]
+    if len(kept) == len(lines):
         return False
-    r = subprocess.run(["ssh-keygen", "-R", host_key_alias(profile), "-f", str(KNOWN_HOSTS)],
-                       capture_output=True)
-    Path(f"{KNOWN_HOSTS}.old").unlink(missing_ok=True)
-    return r.returncode == 0
+    KNOWN_HOSTS.write_text("".join(f"{l}\n" for l in kept))
+    return True
 
 
 class TunnelEngine:
@@ -122,6 +151,7 @@ class TunnelEngine:
         self._thread = None
         self._stopping = None
         self._ssh = None
+        self._ssh_conn = None
         self._server = None
         self._conn_tasks = set()
         self._conn_ids = itertools.count(1)
@@ -131,6 +161,10 @@ class TunnelEngine:
         self._askpass_dir = None
         self._route = None
         self._route_task = None
+        # Per SSH attempt: did TLS to the server come up, and did the server send anything?
+        self._attempt_id = 0
+        self._tls_up = False
+        self._server_spoke = False
 
     # ---------------- public API (any thread) ----------------
 
@@ -152,7 +186,7 @@ class TunnelEngine:
 
     def reconnect_now(self):
         """Restart the SSH client immediately (e.g. user pressed Reconnect)."""
-        if self._loop and self._ssh and self._ssh.returncode is None:
+        if self._loop and (self._ssh_conn or (self._ssh and self._ssh.returncode is None)):
             self._loop.call_soon_threadsafe(self._terminate_ssh)
 
     @property
@@ -209,7 +243,11 @@ class TunnelEngine:
                 await self._stopping.wait()
                 return
             if self.p.route_all:
-                self._route = RouteAll(self)
+                if IS_WINDOWS:
+                    from .winroute import WinRouteAll
+                    self._route = WinRouteAll(self)
+                else:
+                    self._route = RouteAll(self)
                 if not await self._route.start_listeners():
                     final_state, final_detail = FAILED, "Ports needed to route all traffic are in use"
                     return
@@ -254,7 +292,7 @@ class TunnelEngine:
     async def _start_forwarder(self):
         try:
             self._server = await asyncio.start_server(
-                self._on_client, "127.0.0.1", self.p.listen_port, reuse_address=True)
+                self._on_client, "127.0.0.1", self.p.listen_port, reuse_address=not IS_WINDOWS)
         except OSError as e:
             self.log(f"Cannot listen on 127.0.0.1:{self.p.listen_port}: {e.strerror}", "error")
             return False
@@ -321,7 +359,15 @@ class TunnelEngine:
             if first:
                 up_writer.write(first)
                 self.bytes_up += len(first)
-            await self._pipe_both(reader, writer, up_reader, up_writer)
+            first_down = None
+            if not reply:  # the SSH client's own connection (not an HTTP CONNECT)
+                attempt_id = self._attempt_id
+                self._tls_up = True
+
+                def first_down():
+                    if attempt_id == self._attempt_id:
+                        self._server_spoke = True
+            await self._pipe_both(reader, writer, up_reader, up_writer, first_down=first_down)
         except asyncio.CancelledError:
             pass
         except Exception as e:
@@ -351,12 +397,16 @@ class TunnelEngine:
         self._dns_cache[(host, port)] = addr
         return addr
 
-    async def _pipe_both(self, c_reader, c_writer, s_reader, s_writer, count=True):
+    async def _pipe_both(self, c_reader, c_writer, s_reader, s_writer, count=True, first_down=None):
         async def pipe(src, dst, upload):
+            first = not upload and first_down
             while True:
                 data = await src.read(65536)
                 if not data:
                     return
+                if first:
+                    first = False
+                    first_down()
                 dst.write(data)
                 if count and upload:
                     self.bytes_up += len(data)
@@ -378,9 +428,9 @@ class TunnelEngine:
     def _askpass(self):
         if not self._askpass_dir:
             base = os.environ.get("XDG_RUNTIME_DIR") or None
-            self._askpass_dir = tempfile.mkdtemp(prefix="tost-", dir=base)
+            self._askpass_dir = tempfile.mkdtemp(prefix="cloaktunnel-", dir=base)
             script = Path(self._askpass_dir) / "askpass"
-            script.write_text('#!/bin/sh\nprintf "%s\\n" "$TOST_SSH_PASSWORD"\n')
+            script.write_text('#!/bin/sh\nprintf "%s\\n" "$CLOAKTUNNEL_SSH_PASSWORD"\n')
             script.chmod(0o700)
         return str(Path(self._askpass_dir) / "askpass")
 
@@ -421,10 +471,12 @@ class TunnelEngine:
                 self._ssh.send_signal(signal.SIGTERM)
             except ProcessLookupError:
                 pass
+        if self._ssh_conn:
+            self._ssh_conn.close()
 
     async def _ssh_supervisor(self):
         """Run ssh, restarting it while auto-reconnect is on. Returns final (state, detail)."""
-        if not shutil.which("ssh"):
+        if SSH_BACKEND == "openssh" and not shutil.which("ssh"):
             self.log("OpenSSH client not found. Install it with: sudo apt install openssh-client", "error")
             return FAILED, "OpenSSH client (ssh) is not installed"
         bind = "0.0.0.0" if self.p.allow_lan else "127.0.0.1"
@@ -433,19 +485,34 @@ class TunnelEngine:
             return FAILED, f"SOCKS port {self.p.socks_port} is already in use"
 
         attempt = 0
+        backoff = 0  # grows only for real failures, not for a busy server's drops
         while not self._stopping.is_set():
             attempt += 1
+            self._attempt_id += 1
+            self._tls_up = self._server_spoke = False
             started = time.monotonic()
-            outcome, detail = await self._run_ssh_once(attempt)
+            run_once = self._run_asyncssh_once if SSH_BACKEND == "asyncssh" else self._run_ssh_once
+            outcome, detail = await run_once(attempt)
             if self._stopping.is_set():
                 return STOPPED, ""
             if outcome == "fatal":
                 return FAILED, detail
+            busy = self._tls_up and not self._server_spoke
+            if busy:
+                detail = "Server closed the connection before SSH started (server busy?)"
+                self.log(detail, "warn")
             if not self.p.auto_reconnect:
                 return FAILED, detail or "Connection closed"
-            if time.monotonic() - started > 60:
-                attempt = 1  # it was up for a while: reconnect quickly
-            delay = min(2 ** attempt, 30)
+            if busy:
+                # Busy SSL-SSH servers often drop new connections after a timeout
+                # (~10 s) and accept the next one: retry soon, without backing off.
+                # Wait a little longer if it dropped us at once, to avoid hammering it.
+                delay = 1 if time.monotonic() - started >= 5 else 5
+            else:
+                backoff += 1
+                if time.monotonic() - started > 60:
+                    backoff = 1  # it was up for a while: reconnect quickly
+                delay = min(2 ** backoff, 30)
             self.log(f"Reconnecting in {delay} s…", "warn")
             self._set_state(RECONNECTING, f"{detail or 'Connection lost'} — retrying in {delay} s")
             try:
@@ -454,13 +521,84 @@ class TunnelEngine:
                 pass
         return STOPPED, ""
 
+    def _on_authenticated(self):
+        bind = "0.0.0.0" if self.p.allow_lan else "127.0.0.1"
+        self.log(f"SSH authenticated — SOCKS5 proxy ready on {bind}:{self.p.socks_port}", "ok")
+        self._set_state(CONNECTED, f"SOCKS5 proxy on 127.0.0.1:{self.p.socks_port}")
+        if self._route and not self._route_task:
+            server_ip = self._dns_cache.get((self.p.ssh_host.strip(), int(self.p.ssh_port)))
+            self._route_task = asyncio.create_task(self._route.enable(server_ip))
+
+    async def _run_asyncssh_once(self, attempt):
+        """One SSH session with asyncssh: password auth, pinned host key, SOCKS listener."""
+        import asyncssh  # imported lazily: only the Windows build bundles it
+
+        self._set_state(CONNECTING, f"Connecting to {self.p.ssh_host}…" +
+                        (f" (attempt {attempt})" if attempt > 1 else ""))
+        self.log(f"Starting SSH as {self.p.username.strip()} (SOCKS on port {self.p.socks_port})")
+        alias = host_key_alias(self.p)
+        known = stored_host_key(alias)
+        try:
+            trusted = ([asyncssh.import_public_key(known)], [], []) if known else None
+            conn = await asyncio.wait_for(asyncssh.connect(
+                "127.0.0.1", self.p.listen_port, username=self.p.username.strip(),
+                password=self.p.password, known_hosts=trusted, config=[], client_keys=None,
+                agent_path=None, preferred_auth=("password", "keyboard-interactive"),
+                keepalive_interval=15, keepalive_count_max=3), 60)
+        except asyncssh.PermissionDenied:
+            self.log(f"{self.p.username.strip()}: Permission denied.", "error")
+            return "fatal", "Authentication failed — check username and password"
+        except asyncssh.HostKeyNotVerifiable:
+            self.log("The server's host key has changed since the last connection.", "error")
+            return "fatal", "Server host key changed — use “Forget server key” if this is expected"
+        except (OSError, asyncssh.Error, asyncio.TimeoutError, ValueError) as e:
+            reason = "timed out" if isinstance(e, asyncio.TimeoutError) else (
+                getattr(e, "reason", None) or getattr(e, "strerror", None) or str(e) or type(e).__name__)
+            if not (self._tls_up and not self._server_spoke):  # else the supervisor explains it
+                self.log(f"SSH connection failed: {reason}", "error")
+            return "retry", _summarize(str(reason)) or "Could not connect"
+
+        self._ssh_conn = conn
+        try:
+            server = conn.get_extra_info("server_version", "")
+            self.log(f"Remote protocol version: {server}")
+            if not known:
+                key = conn.get_server_host_key()
+                if key:
+                    keytype, b64 = key.export_public_key("openssh").decode().split()[:2]
+                    store_host_key(alias, f"{keytype} {b64}")
+                    self.log(f"Permanently added '{alias}' ({key.get_algorithm()}) to the list of known hosts.")
+            bind = "0.0.0.0" if self.p.allow_lan else "127.0.0.1"
+            try:
+                listener = await conn.forward_socks(bind, self.p.socks_port)
+            except OSError as e:
+                self.log(f"Cannot open SOCKS port {bind}:{self.p.socks_port}: {e.strerror}", "error")
+                return "fatal", f"SOCKS port {self.p.socks_port} is already in use"
+            self._on_authenticated()
+            closed = asyncio.ensure_future(conn.wait_closed())
+            stopping = asyncio.ensure_future(self._stopping.wait())
+            await asyncio.wait({closed, stopping}, return_when=asyncio.FIRST_COMPLETED)
+            stopping.cancel()
+            listener.close()
+            if self._stopping.is_set():
+                return "stopped", ""
+            self.log("SSH connection closed.", "warn")
+            return "retry", "Connection lost"
+        finally:
+            self._ssh_conn = None
+            conn.close()
+            try:
+                await asyncio.wait_for(conn.wait_closed(), 3)
+            except (asyncio.TimeoutError, OSError, asyncssh.Error):
+                pass
+
     async def _run_ssh_once(self, attempt):
         self._set_state(CONNECTING, f"Connecting to {self.p.ssh_host}…" +
                         (f" (attempt {attempt})" if attempt > 1 else ""))
         self.log(f"Starting SSH as {self.p.username.strip()} (SOCKS on port {self.p.socks_port})")
         env = {k: v for k, v in os.environ.items() if k not in ("SSH_AUTH_SOCK", "SSH_AGENT_PID")}
         env.update(SSH_ASKPASS=self._askpass(), SSH_ASKPASS_REQUIRE="force",
-                   TOST_SSH_PASSWORD=self.p.password, LC_ALL="C")
+                   CLOAKTUNNEL_SSH_PASSWORD=self.p.password, LC_ALL="C")
         self._ssh = await asyncio.create_subprocess_exec(
             *self._ssh_command(), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE, env=env, start_new_session=True)
@@ -478,12 +616,7 @@ class TunnelEngine:
             low = text.lower()
             if "authenticated to" in low and not authenticated:
                 authenticated = True
-                self.log("SSH authenticated — SOCKS5 proxy ready on "
-                         f"{'0.0.0.0' if self.p.allow_lan else '127.0.0.1'}:{self.p.socks_port}", "ok")
-                self._set_state(CONNECTED, f"SOCKS5 proxy on 127.0.0.1:{self.p.socks_port}")
-                if self._route and not self._route_task:
-                    server_ip = self._dns_cache.get((self.p.ssh_host.strip(), int(self.p.ssh_port)))
-                    self._route_task = asyncio.create_task(self._route.enable(server_ip))
+                self._on_authenticated()
                 continue
             if "permission denied" in low:
                 fatal = "Authentication failed — check username and password"

@@ -2,8 +2,9 @@
 
 A .tost file is one base64-encoded ``KEY=value`` pair per line. We keep the
 same keys (and the original values for TLS version, Yes/No flags, colors) so
-profiles move freely between this app and TCP Over SSL Tunnel 2.0.0 on Windows.
-Linux-only settings use extra keys, which the Windows app ignores but keeps.
+profiles move freely between this app and the original TCP Over SSL Tunnel 2.0.0.
+Settings the original lacks use extra keys, which it ignores but keeps. (They are
+named LINUX_* for historical reasons; the Windows build reads them too.)
 """
 
 import base64
@@ -14,10 +15,38 @@ import re
 from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
 
-CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "tcp-over-ssl-tunnel"
+IS_WINDOWS = os.name == "nt"
+
+if IS_WINDOWS:
+    CONFIG_DIR = Path(os.environ.get("APPDATA", Path.home() / "AppData" / "Roaming")) / "CloakTunnel"
+    STATE_DIR = Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData" / "Local")) / "CloakTunnel"
+    LEGACY_CONFIG_DIR = CONFIG_DIR.with_name("TCP over SSL Tunnel")
+else:
+    CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "cloaktunnel"
+    STATE_DIR = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local" / "state") / "cloaktunnel"
+    LEGACY_CONFIG_DIR = CONFIG_DIR.with_name("tcp-over-ssl-tunnel")
 PROFILES_DIR = CONFIG_DIR / "profiles"
 SETTINGS_FILE = CONFIG_DIR / "settings.json"
 KNOWN_HOSTS = CONFIG_DIR / "known_hosts"
+LOG_FILE = STATE_DIR / "tunnel.log"
+HOST_KEY_PREFIX = "cloaktunnel-"
+
+
+def migrate_legacy_config():
+    """Copy settings from the app's old name ("TCP over SSL Tunnel") on first run.
+
+    Profiles, settings and remembered server keys come along; server-key
+    entries are relabelled so they stay trusted. The old folder is left as is.
+    """
+    if CONFIG_DIR.exists() or not LEGACY_CONFIG_DIR.is_dir():
+        return False
+    import shutil
+    shutil.copytree(LEGACY_CONFIG_DIR, CONFIG_DIR)
+    if KNOWN_HOSTS.exists():
+        lines = KNOWN_HOSTS.read_text().splitlines()
+        KNOWN_HOSTS.write_text("".join(
+            (HOST_KEY_PREFIX + l[len("tost-"):] if l.startswith("tost-") else l) + "\n" for l in lines))
+    return True
 
 # UI label -> value written to .tost (the Windows app's combo box texts).
 TLS_VERSIONS = {
@@ -76,6 +105,7 @@ class Profile:
         if self.route_all:
             if not self.ssh_enabled:
                 problems.append(("route_all", "Routing all traffic needs the SSH client (Advanced)"))
+        if self.route_all and not IS_WINDOWS:  # Windows: the server resolves names (mapdns)
             try:
                 ipaddress.IPv4Address(self.dns_server.strip())
             except ValueError:
@@ -168,7 +198,7 @@ def _write_private(path, data):
 
 
 class ProfileStore:
-    """Profiles live in ~/.config/tcp-over-ssl-tunnel/profiles/<name>.tost (mode 0600)."""
+    """Profiles live in ~/.config/cloaktunnel/profiles/<name>.tost (mode 0600)."""
 
     def __init__(self, directory=PROFILES_DIR):
         self.dir = Path(directory)
@@ -196,7 +226,7 @@ class ProfileStore:
         return new
 
     def unique_name(self, wanted, ignore=None):
-        base = re.sub(r"[/\\\x00]", "_", wanted).strip(" .") or "Profile"
+        base = re.sub(r'[/\\\x00-\x1f:*?"<>|]', "_", wanted).strip(" .") or "Profile"  # Windows-safe
         existing = {n.lower() for n in self.names()} - {(ignore or "").lower()}
         name, i = base, 2
         while name.lower() in existing:

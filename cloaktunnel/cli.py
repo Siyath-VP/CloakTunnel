@@ -24,15 +24,15 @@ def run(target):
     else:
         sys.exit(f"No profile named {target!r} and no such .tost file. Profiles: {', '.join(store.names()) or '(none)'}")
 
-    if os.environ.get("TOST_PASSWORD"):
-        profile.password = os.environ["TOST_PASSWORD"]
-    if profile.ssh_enabled and not profile.password and sys.stdin.isatty():
+    if os.environ.get("CLOAKTUNNEL_PASSWORD"):
+        profile.password = os.environ["CLOAKTUNNEL_PASSWORD"]
+    if profile.ssh_enabled and not profile.password and sys.stdin and sys.stdin.isatty():
         profile.password = getpass.getpass(f"SSH password for {profile.username}@{profile.ssh_host}: ")
     problems = profile.validate()
     if problems:
         sys.exit("Profile is incomplete: " + "; ".join(m for _, m in problems))
 
-    tty = sys.stdout.isatty()
+    tty = bool(sys.stdout) and sys.stdout.isatty()  # None in the windowed .exe
     done = threading.Event()
 
     def on_event(kind, data):

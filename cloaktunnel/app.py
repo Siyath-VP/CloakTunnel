@@ -12,12 +12,11 @@ gi.require_version("Adw", "1")
 from gi.repository import Adw, Gdk, Gio, GLib, Gtk, Pango  # noqa: E402
 
 from . import APP_ID, APP_NAME, VERSION, routeall, sysproxy  # noqa: E402
-from .profile import Profile, ProfileStore, Settings  # noqa: E402
+from .profile import LOG_FILE, Profile, ProfileStore, Settings  # noqa: E402
 from .tunnel import (ACTIVE_STATES, CONNECTED, CONNECTING, FAILED, LISTENING,  # noqa: E402
                      RECONNECTING, STARTING, STOPPED, TunnelEngine, forget_host_key)
 
 DATA_DIR = Path(__file__).resolve().parent.parent / "data"
-LOG_FILE = Path(GLib.get_user_state_dir()) / "tcp-over-ssl-tunnel" / "tunnel.log"
 
 TLS_CHOICES = [("auto", "Automatic"), ("tls1.3", "TLS 1.3"), ("tls1.2", "TLS 1.2"),
                ("tls1.1", "TLS 1.1 (legacy)"), ("tls1.0", "TLS 1.0 (legacy)")]
@@ -41,8 +40,8 @@ CSS = """
 .status-badge.busy  { background: var(--accent-bg-color);  color: var(--accent-fg-color); }
 .status-badge.warn  { background: var(--warning-bg-color); color: var(--warning-fg-color); }
 .status-badge.error { background: var(--error-bg-color);   color: var(--error-fg-color); }
-.status-badge.busy image, .status-badge.warn image { animation: tost-pulse 0.9s ease-in-out infinite alternate; }
-@keyframes tost-pulse { from { opacity: 1; } to { opacity: 0.35; } }
+.status-badge.busy image, .status-badge.warn image { animation: ct-pulse 0.9s ease-in-out infinite alternate; }
+@keyframes ct-pulse { from { opacity: 1; } to { opacity: 0.35; } }
 .stat { font-feature-settings: "tnum"; }
 .stat-value { font-weight: 700; font-feature-settings: "tnum"; }
 .connect-button { min-width: 220px; min-height: 46px; font-size: 1.1em; font-weight: 700; }
@@ -167,7 +166,7 @@ class Window(Adw.ApplicationWindow):
         menu.append_section(None, files)
         other = Gio.Menu()
         other.append("Forget Server Key", "win.forget-host-key")
-        other.append("About TCP over SSL Tunnel", "win.about")
+        other.append("About CloakTunnel", "win.about")
         menu.append_section(None, other)
         return menu
 

@@ -1,6 +1,6 @@
 """Root helper for "Route all traffic" mode. Started through pkexec, stdlib only.
 
-It installs one nftables table (``inet tost``) that sends every outgoing TCP
+It installs one nftables table (``inet cloaktunnel``) that sends every outgoing TCP
 connection to the app's local transparent proxy and DNS to its DNS proxy, and
 rejects everything else that would leave the machine outside the tunnel
 (UDP, IPv6, ping). LAN addresses and the tunnel server itself stay direct.
@@ -19,8 +19,9 @@ import signal
 import subprocess
 import sys
 
-TABLE = "tost"
-PID_FILE = "/run/tost-route.pid"
+TABLE = "cloaktunnel"
+PID_FILE = "/run/cloaktunnel-route.pid"
+LEGACY = ("tost", "/run/tost-route.pid")  # before the app was renamed
 
 LAN4 = ["0.0.0.0/8", "10.0.0.0/8", "127.0.0.0/8", "169.254.0.0/16", "172.16.0.0/12",
         "192.168.0.0/16", "224.0.0.0/4", "255.255.255.255/32"]
@@ -77,11 +78,12 @@ def nft(args, stdin=None):
 
 
 def remove_rules():
-    nft(["delete", "table", "inet", TABLE])
-    try:
-        os.unlink(PID_FILE)
-    except FileNotFoundError:
-        pass
+    for table, pid_file in ((TABLE, PID_FILE), LEGACY):
+        nft(["delete", "table", "inet", table])
+        try:
+            os.unlink(pid_file)
+        except FileNotFoundError:
+            pass
 
 
 def main():
